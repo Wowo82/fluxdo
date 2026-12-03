@@ -1,0 +1,135 @@
+name: Android Release arm64
+
+# 只产出一个 64 位(arm64-v8a)正式包：
+#   - 手动触发：Actions → Android Release arm64 → Run workflow
+#   - 推送到 uuu 分支时自动构建
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - uuu
+
+env:
+  FLUTTER_VERSION: '3.50.0'
+  ANDROID_NDK_VERSION: '27.3.13750724'
+
+jobs:
+  build_arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      # ubuntu-latest 可用空间约 14GB，Flutter + NDK + Rust + Gradle 会写满，
+      # 先删掉本构建用不到的预装组件（与 build.yaml 保持一致）。
+      - name: Free disk space
+        run: |
+          echo "清理前:" && df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android/sdk/ndk \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          echo "清理后:" && df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core/net_core
+          key: android-arm64
+
+      - name: Setup Android build environment
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk
+          sudo apt-get update && sudo apt-get install -y cmake
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;${{ env.ANDROID_NDK_VERSION }}'
+
+      - name: Configure Android NDK path
+        run: |
+          ndk_path="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          test -d "${ndk_path}"
+          echo "ANDROID_NDK_HOME=${ndk_path}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${ndk_path}" >> "${GITHUB_ENV}"
+
+      # secrets 未配置时回退 debug 签名（gradle 里已有兜底逻辑），
+      # 配置了则用正式签名密钥。
+      - name: Setup Android Signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_PROPERTIES: ${{ secrets.ANDROID_KEY_PROPERTIES }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            echo "${KEYSTORE_BASE64}" | base64 -d > android/app/upload-keystore.jks
+            printf '%s\n' "${KEY_PROPERTIES}" > android/key.properties
+            echo "使用正式签名密钥"
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_BASE64，本次产物使用 debug 签名"
+          fi
+
+      - name: Build APK (arm64-v8a, release)
+        run: |
+          dart tool/flutterw.dart build apk --release \
+            --target-platform android-arm64 \
+            --split-debug-info=build/symbols
+
+      - name: Verify artifact
+        run: |
+          unzip -l build/app/outputs/flutter-apk/app-release.apk | grep "lib/arm64-v8a/libfluxdo_net.so"
+          if unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -E "lib/(armeabi-v7a|x86|x86_64)/"; then
+            echo "error: 产物中混入了非 arm64 架构" >&2
+            exit 1
+          fi
+
+      - name: Collect APK
+        id: apk
+        run: |
+          version=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          name="fluxdo-${version}-arm64-release"
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/${name}.apk"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          ls -lh "dist/${name}.apk"
+          echo "$(sha256sum "dist/${name}.apk")" > "dist/${name}.apk.sha256"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: |
+            dist/*.apk
+            dist/*.sha256
+          retention-days: 30
+          if-no-files-found: error

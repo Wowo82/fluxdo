@@ -1,4 +1,4 @@
-package com.github.lingyan000.fluxdo
+package com.ui.lingyan000.fluxdo
 
 import android.annotation.TargetApi
 import android.animation.Animator

@@ -1,4 +1,4 @@
-package com.github.lingyan000.fluxdo
+package com.ui.lingyan000.fluxdo
 
 import android.app.Application
 import android.util.Log
